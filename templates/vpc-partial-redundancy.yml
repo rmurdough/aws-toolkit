@@ -1,0 +1,374 @@
+AWSTemplateFormatVersion: 2010-09-09
+
+Description: >-
+  Basic VPC for application stacks: one VPC across three Availability Zones
+  with public and private subnets and a SINGLE NAT gateway in AZ A, through
+  which every AZ's private subnets route outbound traffic (partial
+  redundancy — the lower-cost option; outbound private connectivity is lost
+  if AZ A fails). Includes VPC flow logs (REJECT traffic, 365-day retention)
+  and an S3 gateway endpoint.
+  Synthesized from battle-tested VPC templates across production platforms.
+  Every CIDR block is an optional parameter with a default; subnet CIDRs
+  must fall within the VPC CIDR.
+
+Parameters:
+  StackPrefix:
+    Description: >-
+      Required prefix applied to every resource name, tag, log group and
+      export name (for example "acme-test" yields "acme-test-vpc").
+    Type: String
+
+  VpcCidr:
+    Description: CIDR block for the VPC.
+    Type: String
+    Default: 172.31.0.0/16
+
+  PublicSubnetACidr:
+    Description: CIDR block for public subnet A; must fall within VpcCidr.
+    Type: String
+    Default: 172.31.0.0/20
+
+  PublicSubnetBCidr:
+    Description: CIDR block for public subnet B; must fall within VpcCidr.
+    Type: String
+    Default: 172.31.16.0/20
+
+  PublicSubnetCCidr:
+    Description: CIDR block for public subnet C; must fall within VpcCidr.
+    Type: String
+    Default: 172.31.32.0/20
+
+  PrivateSubnetACidr:
+    Description: CIDR block for private subnet A; must fall within VpcCidr.
+    Type: String
+    Default: 172.31.96.0/20
+
+  PrivateSubnetBCidr:
+    Description: CIDR block for private subnet B; must fall within VpcCidr.
+    Type: String
+    Default: 172.31.112.0/20
+
+  PrivateSubnetCCidr:
+    Description: CIDR block for private subnet C; must fall within VpcCidr.
+    Type: String
+    Default: 172.31.128.0/20
+
+Resources:
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-gateway
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref VPC
+
+  ### Subnets
+  # No MapPublicIpOnLaunch on any subnet: the Well-Architected Security
+  # Pillar (SEC-3.7/SEC-5.3) requires public IP assignment to be explicit
+  # (EIP, ALB) rather than automatic. Private subnets are unaffected —
+  # the property defaults to false.
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref PublicSubnetACidr
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-public-a
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref PublicSubnetBCidr
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-public-b
+
+  PublicSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Ref PublicSubnetCCidr
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-public-c
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref PrivateSubnetACidr
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-private-a
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref PrivateSubnetBCidr
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-private-b
+
+  PrivateSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Ref PrivateSubnetCCidr
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-private-c
+
+  ### NAT
+  NatGatewayEIPA:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-nat-ip-a
+
+  NatGatewayA:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGatewayEIPA.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-nat-a
+
+  # Single-NAT topology: the NatGatewayEIPB/C and NatGatewayB/C resources
+  # from the full-redundancy variant are intentionally absent. Private route
+  # tables in every AZ route outbound traffic through NatGatewayA in AZ A.
+
+  ### Routes
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-routes-public
+
+  PublicRouteTableInternetRoute:
+    Type: AWS::EC2::Route
+    # WA Security Pillar NO_UNRESTRICTED_ROUTE_TO_IGW is suppressed here:
+    # a 0.0.0.0/0 route to the IGW is what makes a subnet public, so the
+    # rule as published cannot be satisfied by any VPC with public
+    # subnets. This route exists only in the dedicated public route
+    # table; private route tables route solely to the NAT gateways.
+    Metadata:
+      guard:
+        SuppressedRules:
+          - NO_UNRESTRICTED_ROUTE_TO_IGW
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnetA
+
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnetB
+
+  PublicSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnetC
+
+  PrivateRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-routes-private-a
+
+  PrivateRouteTableAInternetRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayA
+
+  PrivateRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-routes-private-b
+
+  PrivateRouteTableBInternetRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayA
+
+  PrivateRouteTableC:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${StackPrefix}-routes-private-c
+
+  PrivateRouteTableCInternetRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableC
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayA
+
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableA
+      SubnetId: !Ref PrivateSubnetA
+
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableB
+      SubnetId: !Ref PrivateSubnetB
+
+  PrivateSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableC
+      SubnetId: !Ref PrivateSubnetC
+
+  ### VPC Flow Logs
+  VpcFlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    # WA Security Pillar CLOUDWATCH_LOG_GROUP_ENCRYPTED (SEC-8.3) is
+    # suppressed here: log group encryption requires a customer-managed
+    # KMS key plus a service-principal key policy — an account-level
+    # decision for the consuming repo, not a default this template should
+    # impose. Wire KmsKeyId in when a key strategy is adopted.
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_LOG_GROUP_ENCRYPTED
+    # Flow logs are security evidence: retain the group (and its logs) when
+    # the stack is deleted. UpdateReplacePolicy stays Delete because the
+    # group name is fixed — retaining on replace would collide on the next
+    # create. Caveat: recreating a stack with the same StackPrefix after
+    # deletion requires removing the retained group first.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /${StackPrefix}/vpc-flow-logs
+      RetentionInDays: 365
+
+  VpcFlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: vpc-flow-logs.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref VpcFlowLogPolicy
+
+  # Customer-managed policy rather than an inline policy: the
+  # Well-Architected Security Pillar (SEC-2.3/3.2/3.4) forbids inline
+  # policies on IAM entities. The logs:* actions include CreateLogGroup,
+  # which is not resource-level, so the resource stays '*'.
+  VpcFlowLogPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+              - logs:DescribeLogGroups
+              - logs:DescribeLogStreams
+            Resource: '*'
+
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref VPC
+      ResourceType: VPC
+      TrafficType: REJECT
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref VpcFlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt VpcFlowLogRole.Arn
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTableA
+        - !Ref PrivateRouteTableB
+        - !Ref PrivateRouteTableC
+
+Outputs:
+  VpcId:
+    Description: Reference to the created VPC
+    Value: !Ref VPC
+    Export:
+      Name: !Sub ${StackPrefix}-vpc
+
+  PublicSubnets:
+    Description: A list of the public subnets
+    Value: !Join [',', [!Ref PublicSubnetA, !Ref PublicSubnetB, !Ref PublicSubnetC]]
+    Export:
+      Name: !Sub ${StackPrefix}-public-subnets
+
+  PrivateSubnets:
+    Description: A list of the private subnets
+    Value: !Join [',', [!Ref PrivateSubnetA, !Ref PrivateSubnetB, !Ref PrivateSubnetC]]
+    Export:
+      Name: !Sub ${StackPrefix}-private-subnets
+
+  PublicSubnetA:
+    Description: Public Subnet A
+    Value: !Ref PublicSubnetA
+    Export:
+      Name: !Sub ${StackPrefix}-public-subnet-a

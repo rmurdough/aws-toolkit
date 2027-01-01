@@ -1,0 +1,75 @@
+name: PR
+
+# Invoked on any pull request. Two gates, both at the strictest setting the
+# repo allows:
+#
+# 1. cfn-lint — every rule class including informational rules, plus
+#    experimental rules (-e), exiting non-zero on ANY finding. The policy
+#    lives in .cfnlintrc at the repo root. cfn-lint is deliberately
+#    installed unpinned so new rules and resource specs land with every run;
+#    pin the version in the pip step if that churn becomes a problem.
+# 2. cfn-guard — the AWS Well-Architected Security Pillar rule set from the
+#    official AWS Guard Rules Registry, at pinned versions (cfn-guard
+#    3.4.0, registry 1.0.2). Bump those pins deliberately, not silently.
+#
+# Local reproduction of the exact checks:
+#   cfn-lint -e --non-zero-exit-code informational templates/*.yml
+#   cfn-guard validate --rules <wa-Security-Pillar.guard> --data templates/vpc.yml
+#
+# Future additions: actionlint over workflows, a Go test matrix over libs/.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cfn-lint:
+    name: cfn-lint (strictest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up isolated Python
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/pip install --disable-pip-version-check --quiet cfn-lint
+
+      - name: Lint templates
+        # Extend the glob when other template formats land (yaml/json).
+        run: .ci-venv/bin/cfn-lint -e --non-zero-exit-code informational templates/*.yml
+
+  cfn-guard:
+    name: cfn-guard (Well-Architected Security Pillar)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install cfn-guard (pinned 3.4.0)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/cfn-guard.tar.gz" \
+            "https://github.com/aws-cloudformation/cloudformation-guard/releases/download/3.4.0/cfn-guard-v3-ubuntu-latest.tar.gz"
+          tar xzf "$RUNNER_TEMP/cfn-guard.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cfn-guard-v3-ubuntu-latest" >> "$GITHUB_PATH"
+
+      - name: Fetch Well-Architected Security Pillar ruleset (pinned registry 1.0.2)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/ruleset.zip" \
+            "https://github.com/aws-cloudformation/aws-guard-rules-registry/releases/download/1.0.2/ruleset-build-v1.0.2.zip"
+          unzip -j "$RUNNER_TEMP/ruleset.zip" "output/wa-Security-Pillar.guard" -d "$RUNNER_TEMP"
+
+      - name: Validate templates
+        run: |
+          set -euo pipefail
+          status=0
+          for template in templates/*.yml; do
+            cfn-guard validate \
+              --rules "$RUNNER_TEMP/wa-Security-Pillar.guard" \
+              --data "$template" \
+              --show-summary fail || status=1
+          done
+          exit "$status"
