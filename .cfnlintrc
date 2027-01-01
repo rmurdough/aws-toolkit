@@ -1,0 +1,22 @@
+# cfn-lint policy for this repo — picked up automatically whenever
+# cfn-lint runs from the repo root (CI: .github/workflows/pr.yml, and local
+# runs). Template selection is NOT done here: cfn-lint's config globs are
+# brittle (no ** recursion, and a pattern matching nothing is a hard error),
+# so callers pass template paths explicitly:
+#
+#   cfn-lint -e --non-zero-exit-code informational templates/*.yml
+#
+# That is the strictest policy this repo allows: every rule class including
+# informational (I) rules (off by default), experimental rules (-e), and a
+# non-zero exit on ANY finding. Pin nothing about cfn-lint itself — the CI
+# installs it unpinned so new rules and resource specs land with every run.
+include_checks:
+  - I
+
+ignore_checks:
+  # I4010 (experimental): requires top-level and per-resource
+  # Metadata.com.aws.cloudformation.Context architecture blocks. The
+  # metadata schema is new and still evolving; adopting it across every
+  # template is a deliberate follow-up, not a standing exemption. When the
+  # feature stabilizes, add the Context blocks and remove this entry.
+  - I4010
