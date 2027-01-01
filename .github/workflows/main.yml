@@ -1,0 +1,92 @@
+name: Main
+
+# Invoked on every push to main (merge or direct commit): cuts the next
+# semver tag and a matching GitHub Release — release-every-merge.
+#
+# Bump rules, scanned from commit messages since the previous tag:
+#   - major: conventional breaking markers ("feat!: ...", "BREAKING
+#     CHANGE", ...) or an explicit [major] marker
+#   - minor: "feat: ..." / "feat(scope): ..." or an explicit [minor] marker
+#   - patch: everything else (including [patch])
+#
+# The first tag on a fresh repo is v0.1.0; tag v1.0.0 manually when the
+# toolkit is considered stable. Published tags are never moved — the
+# workflow aborts if the computed tag already exists.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+# Queue rapid pushes instead of racing two runs to the same version.
+concurrency:
+  group: main-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Cut release tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch tags
+        run: git fetch --tags --force
+
+      - name: Compute and push tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Idempotency: never re-tag a commit that already carries a tag.
+          if [ -n "$(git tag --points-at HEAD)" ]; then
+            echo "HEAD already tagged — nothing to do."
+            exit 0
+          fi
+
+          # Latest reachable semver tag. The glob keeps future
+          # libs/<name>/vX.Y.Z Go-module tags out of the release line.
+          LAST_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || true)
+
+          if [ -z "$LAST_TAG" ]; then
+            NEW_TAG="v0.1.0"
+            NOTES_SRC="HEAD"
+          else
+            LOG=$(git log "${LAST_TAG}..HEAD" --pretty=%B)
+            if printf '%s\n' "$LOG" | grep -qiE '(feat|fix|chore|docs|refactor|test|build|ci|perf|deps)(\([^)]*\))?!:|BREAKING CHANGE|\[major\]'; then
+              BUMP=major
+            elif printf '%s\n' "$LOG" | grep -qiE '^feat(\([^)]*\))?:|\[minor\]'; then
+              BUMP=minor
+            else
+              BUMP=patch
+            fi
+
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${LAST_TAG#v}"
+            PATCH="${PATCH%%[-+]*}"
+            case "$BUMP" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              patch) PATCH=$((PATCH + 1)) ;;
+            esac
+            NEW_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+            NOTES_SRC="${LAST_TAG}..HEAD"
+          fi
+
+          # Immutability contract: refuse to move a published version.
+          if git rev-parse -q --verify "refs/tags/${NEW_TAG}" >/dev/null; then
+            echo "Tag ${NEW_TAG} already exists — aborting rather than moving it." >&2
+            exit 1
+          fi
+
+          git tag -a "$NEW_TAG" -m "Release ${NEW_TAG}"
+          git push origin "$NEW_TAG"
+
+          NOTES=$(git log "$NOTES_SRC" --pretty=%s | sed 's/^/- /')
+          gh release create "$NEW_TAG" --title "$NEW_TAG" --notes "$NOTES"
+
+          echo "Cut ${NEW_TAG}"
