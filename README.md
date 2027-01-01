@@ -27,7 +27,8 @@ pipeline you have to adopt whole.
 
 | Path | What it is |
 |---|---|
-| `templates/vpc.yml` | Basic VPC: three AZs, public + private subnets, a NAT gateway per AZ, REJECT-traffic flow logs, S3 gateway endpoint |
+| `templates/vpc-full-redundancy.yml` | Basic VPC: three AZs, public + private subnets, a NAT gateway **in every AZ** (higher cost), REJECT-traffic flow logs, S3 gateway endpoint |
+| `templates/vpc-partial-redundancy.yml` | Same VPC with a **single NAT gateway in AZ A** serving every AZ's outbound private traffic (lower cost; outbound private connectivity is lost if AZ A fails) |
 | `.cfnlintrc` | The repo's cfn-lint policy — every rule class enabled, suppressions only with written rationale |
 | `.github/workflows/pr.yml` | Per-PR gates: strict cfn-lint + cfn-guard against the AWS Well-Architected Security Pillar |
 | `.github/workflows/main.yml` | Release-every-merge: auto semver tag + GitHub Release on push to main |
@@ -48,7 +49,7 @@ gitlink). Deploy from your own workflow — orchestration stays yours:
 - uses: aws-actions/aws-cloudformation-github-deploy@v2
   with:
     name: myenv-vpc
-    template: ./infra/templates/vpc.yml
+    template: ./infra/templates/vpc-full-redundancy.yml
     parameter-overrides: >-
       StackPrefix=myenv
 ```
@@ -82,14 +83,24 @@ Suppressions are allowed only with a written rationale next to them — in
 `.cfnlintrc` for cfn-lint, in `Metadata.guard.SuppressedRules` for cfn-guard.
 Published tags and Go module versions are never moved.
 
-## The VPC template
+## The VPC templates
 
-The shape synthesized from production VPC templates across multiple platforms:
+Two variants of the same VPC, differing only in NAT topology — the tradeoff
+between redundancy and cost:
+
+- **`vpc-full-redundancy`** — a NAT gateway in every AZ; each private subnet
+  routes outbound traffic through its own AZ's NAT. Higher cost; outbound
+  private connectivity survives an AZ failure.
+- **`vpc-partial-redundancy`** — a single NAT gateway in AZ A; every AZ's
+  private route tables route outbound traffic through it. Lower cost;
+  outbound private connectivity is lost if AZ A fails.
+
+Shared shape, synthesized from production VPC templates across multiple
+platforms:
 
 - VPC with DNS support + hostnames enabled; three Availability Zones.
-- Public and private `/20` subnets per AZ; a NAT gateway per AZ (private
-  subnets route solely to their AZ's NAT; the public route table routes to the
-  IGW); an S3 gateway endpoint on the private route tables.
+- Public and private `/20` subnets per AZ; the public route table routes to
+  the IGW; an S3 gateway endpoint on the private route tables.
 - VPC flow logs (REJECT traffic — the cheap, high-signal setting) to a retained
   CloudWatch log group with a customer-managed (not inline) IAM policy.
 - No automatic public IP assignment anywhere — public exposure is explicit

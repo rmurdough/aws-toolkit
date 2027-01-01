@@ -2,8 +2,11 @@ AWSTemplateFormatVersion: 2010-09-09
 
 Description: >-
   Basic VPC for application stacks: one VPC across three Availability Zones
-  with public and private subnets, a NAT gateway per AZ, VPC flow logs
-  (REJECT traffic, 365-day retention) and an S3 gateway endpoint.
+  with public and private subnets and a SINGLE NAT gateway in AZ A, through
+  which every AZ's private subnets route outbound traffic (partial
+  redundancy — the lower-cost option; outbound private connectivity is lost
+  if AZ A fails). Includes VPC flow logs (REJECT traffic, 365-day retention)
+  and an S3 gateway endpoint.
   Synthesized from battle-tested VPC templates across production platforms.
   Every CIDR block is an optional parameter with a default; subnet CIDRs
   must fall within the VPC CIDR.
@@ -158,41 +161,9 @@ Resources:
         - Key: Name
           Value: !Sub ${StackPrefix}-nat-a
 
-  NatGatewayEIPB:
-    Type: AWS::EC2::EIP
-    DependsOn: InternetGatewayAttachment
-    Properties:
-      Domain: vpc
-      Tags:
-        - Key: Name
-          Value: !Sub ${StackPrefix}-nat-ip-b
-
-  NatGatewayB:
-    Type: AWS::EC2::NatGateway
-    Properties:
-      AllocationId: !GetAtt NatGatewayEIPB.AllocationId
-      SubnetId: !Ref PublicSubnetB
-      Tags:
-        - Key: Name
-          Value: !Sub ${StackPrefix}-nat-b
-
-  NatGatewayEIPC:
-    Type: AWS::EC2::EIP
-    DependsOn: InternetGatewayAttachment
-    Properties:
-      Domain: vpc
-      Tags:
-        - Key: Name
-          Value: !Sub ${StackPrefix}-nat-ip-c
-
-  NatGatewayC:
-    Type: AWS::EC2::NatGateway
-    Properties:
-      AllocationId: !GetAtt NatGatewayEIPC.AllocationId
-      SubnetId: !Ref PublicSubnetC
-      Tags:
-        - Key: Name
-          Value: !Sub ${StackPrefix}-nat-c
+  # Single-NAT topology: the NatGatewayEIPB/C and NatGatewayB/C resources
+  # from the full-redundancy variant are intentionally absent. Private route
+  # tables in every AZ route outbound traffic through NatGatewayA in AZ A.
 
   ### Routes
   PublicRouteTable:
@@ -266,7 +237,7 @@ Resources:
     Properties:
       RouteTableId: !Ref PrivateRouteTableB
       DestinationCidrBlock: 0.0.0.0/0
-      NatGatewayId: !Ref NatGatewayB
+      NatGatewayId: !Ref NatGatewayA
 
   PrivateRouteTableC:
     Type: AWS::EC2::RouteTable
@@ -281,7 +252,7 @@ Resources:
     Properties:
       RouteTableId: !Ref PrivateRouteTableC
       DestinationCidrBlock: 0.0.0.0/0
-      NatGatewayId: !Ref NatGatewayC
+      NatGatewayId: !Ref NatGatewayA
 
   PrivateSubnetARouteTableAssociation:
     Type: AWS::EC2::SubnetRouteTableAssociation
