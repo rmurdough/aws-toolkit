@@ -83,6 +83,13 @@ jobs:
             exit 1
           fi
 
+          # Annotated tags need a tagger identity, and the runner ships
+          # without one — git fails with exit 128 ("Committer identity
+          # unknown") unless an identity is configured. Use the standard
+          # Actions bot identity.
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
           git tag -a "$NEW_TAG" -m "Release ${NEW_TAG}"
           git push origin "$NEW_TAG"
 
